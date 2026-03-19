@@ -50,6 +50,14 @@ from logger import log
 BATCH_SIZE = 100
 
 
+def _resolve_channel(ch: str):
+    """Convert numeric channel string to int; leave usernames/links as str."""
+    try:
+        return int(ch)
+    except ValueError:
+        return ch
+
+
 def _has_media(msg: Message) -> bool:
     """Return True if the message carries downloadable media."""
     return msg.media is not None and not isinstance(msg.media, type(None))
@@ -322,8 +330,8 @@ async def migrate(client: TelegramClient) -> None:
     Main migration loop. Walks source channel oldest→newest, processing each
     message (or album group) and tracking state in SQLite.
     """
-    source = await client.get_entity(SOURCE_CHANNEL)
-    dest = await client.get_entity(DEST_CHANNEL)
+    source = await client.get_entity(_resolve_channel(SOURCE_CHANNEL))
+    dest = await client.get_entity(_resolve_channel(DEST_CHANNEL))
 
     log.info("Source  : %s", SOURCE_CHANNEL)
     log.info("Dest    : %s", DEST_CHANNEL)
@@ -402,8 +410,8 @@ async def retry_failed(client: TelegramClient) -> None:
         log.info("No failed messages to retry.")
         return
 
-    source = await client.get_entity(SOURCE_CHANNEL)
-    dest = await client.get_entity(DEST_CHANNEL)
+    source = await client.get_entity(_resolve_channel(SOURCE_CHANNEL))
+    dest = await client.get_entity(_resolve_channel(DEST_CHANNEL))
 
     log.info("[RETRY] %d failed messages to retry", len(failed_ids))
     for src_id in failed_ids:
@@ -423,8 +431,8 @@ async def retry_failed(client: TelegramClient) -> None:
 
 async def test_single_message(client: TelegramClient, msg_id: int) -> None:
     """Download + upload a single message for testing purposes."""
-    source = await client.get_entity(SOURCE_CHANNEL)
-    dest = await client.get_entity(DEST_CHANNEL)
+    source = await client.get_entity(_resolve_channel(SOURCE_CHANNEL))
+    dest = await client.get_entity(_resolve_channel(DEST_CHANNEL))
 
     msgs = await client.get_messages(source, ids=msg_id)
     msg = msgs[0] if isinstance(msgs, list) else msgs

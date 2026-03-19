@@ -24,15 +24,15 @@ author = "agent"
 
 [[workflows.workflow.tasks]]
 task = "workflow.run"
-args = "Telegram Login"
+args = "Channel Migration"
 
 [[workflows.workflow]]
-name = "Telegram Login"
+name = "Channel Migration"
 author = "agent"
 
 [[workflows.workflow.tasks]]
 task = "shell.exec"
-args = "cd telegram-migrator && python3 login_interactive.py"
+args = "cd telegram-migrator && python3 run_migration.py"
 
 [workflows.workflow.metadata]
 outputType = "console"

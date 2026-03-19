@@ -30,16 +30,22 @@ async def get_authenticated_client() -> TelegramClient:
     """
     Return a started, authenticated TelegramClient.
 
-    If not already logged in (file session without saved credentials),
-    the user will be prompted interactively for their phone / OTP / 2FA.
+    When STRING_SESSION is set we connect directly — no interactive prompt needed.
+    Without a session, client.start() will handle interactive phone/OTP login.
     """
     client = _make_client()
-    await client.start(phone=PHONE if PHONE else None)
+
+    if STRING_SESSION:
+        # Session already contains auth — just connect and verify
+        await client.connect()
+    else:
+        # Interactive login (will prompt for phone/OTP if not already authorised)
+        await client.start(phone=PHONE if PHONE else None)
 
     if not await client.is_user_authorized():
         raise RuntimeError(
             "Client is not authorised. "
-            "Run generate_session.py to create a String Session first."
+            "Run login_interactive.py to create a String Session first."
         )
 
     me = await client.get_me()
