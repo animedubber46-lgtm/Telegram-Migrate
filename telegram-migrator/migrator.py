@@ -1,40 +1,30 @@
 """
 migrator.py - Core migration engine.
 
-Reads messages from SOURCE_CHANNEL (oldest first), downloads media,
-re-uploads to DEST_CHANNEL as fresh posts, and tracks progress in SQLite.
+Forwards messages from SOURCE_CHANNEL to DEST_CHANNEL using Telegram's
+native forward API with hide_author=True so no "Forwarded from" tag appears.
+No downloading or uploading — much faster and no disk usage.
 
 Key design decisions
 --------------------
 • Uses iter_messages(reverse=True) so we always walk oldest → newest.
-• Album (grouped) messages are collected and sent as a single media group.
-• FloodWaitError is caught globally and sleeps exactly the required seconds.
-• Temp files are deleted immediately after a successful upload.
+• Albums (grouped_id) are forwarded together in one batch call.
+• FloodWaitError is caught and sleeps exactly the required seconds.
+• Every forwarded message ID is recorded in SQLite for resume support.
 • Chunked processing: we never hold the full message list in memory.
 """
 
 import asyncio
-import os
-import time
-from pathlib import Path
 from typing import Optional
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
-from telethon.tl.types import (
-    Message,
-    MessageMediaPhoto,
-    MessageMediaDocument,
-    InputMediaUploadedPhoto,
-    InputMediaUploadedDocument,
-)
+from telethon.tl.types import Message
 
 import database as db
-from caption_cleaner import clean_caption
 from config import (
     SOURCE_CHANNEL,
     DEST_CHANNEL,
-    KEEP_CAPTION,
     COPY_TEXT_MESSAGES,
     DRY_RUN,
     LIMIT,
@@ -42,16 +32,15 @@ from config import (
     END_AT_MESSAGE_ID,
     DELAY_BETWEEN_UPLOADS,
     MAX_RETRIES,
-    TEMP_DIR,
 )
 from logger import log
 
-# Maximum messages to fetch per Telethon page (Telegram API limit is 100)
-BATCH_SIZE = 100
+# How many message IDs to forward in one API call (Telegram allows up to 100)
+FORWARD_BATCH = 100
 
 
 def _resolve_channel(ch: str):
-    """Convert numeric channel string to int; leave usernames/links as str."""
+    """Convert a numeric channel string to int; leave usernames/links as str."""
     try:
         return int(ch)
     except ValueError:
@@ -59,267 +48,126 @@ def _resolve_channel(ch: str):
 
 
 def _has_media(msg: Message) -> bool:
-    """Return True if the message carries downloadable media."""
-    return msg.media is not None and not isinstance(msg.media, type(None))
-
-
-def _get_temp_path(msg_id: int, extension: str = "") -> Path:
-    """Build a deterministic temp file path for a given message id."""
-    tmp = Path(TEMP_DIR)
-    tmp.mkdir(parents=True, exist_ok=True)
-    return tmp / f"msg_{msg_id}{extension}"
-
-
-def _caption_for(msg: Message) -> Optional[str]:
-    """Return the caption to send, respecting KEEP_CAPTION and cleaning rules."""
-    if not KEEP_CAPTION:
-        return None
-    raw = msg.text or ""
-    return clean_caption(raw) or None
+    return msg.media is not None
 
 
 async def _sleep_floodwait(seconds: int) -> None:
     log.warning("[FLOODWAIT] Sleeping %d seconds as requested by Telegram.", seconds)
-    await asyncio.sleep(seconds + 1)  # +1 safety buffer
+    await asyncio.sleep(seconds + 1)
 
 
-async def _download_media(client: TelegramClient, msg: Message) -> Optional[Path]:
-    """
-    Download msg's media to TEMP_DIR.
-    Returns the path on success, None on failure.
-    """
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            path = await client.download_media(msg, file=str(TEMP_DIR) + "/")
-            if path:
-                log.debug("[DOWNLOAD] msg_id=%d -> %s (attempt %d)", msg.id, path, attempt)
-                return Path(path)
-            log.warning("[DOWNLOAD] msg_id=%d returned no path (attempt %d)", msg.id, attempt)
-        except FloodWaitError as e:
-            await _sleep_floodwait(e.seconds)
-        except Exception as exc:
-            log.error("[DOWNLOAD] msg_id=%d attempt %d failed: %s", msg.id, attempt, exc)
-            await asyncio.sleep(2 ** attempt)
-    return None
-
-
-async def _upload_single(
+async def _forward(
     client: TelegramClient,
+    source,
     dest,
-    msg: Message,
-    file_path: Path,
-) -> Optional[Message]:
-    """Upload a single-media message. Returns the sent Message or None."""
-    caption = _caption_for(msg)
-
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            sent = await client.send_file(
-                dest,
-                file=str(file_path),
-                caption=caption,
-                supports_streaming=True,
-                force_document=False,
-            )
-            log.info(
-                "[UPLOAD] src=%d -> dest=%d (%s) attempt=%d",
-                msg.id,
-                sent.id,
-                file_path.name,
-                attempt,
-            )
-            return sent
-        except FloodWaitError as e:
-            await _sleep_floodwait(e.seconds)
-        except Exception as exc:
-            log.error(
-                "[UPLOAD] src=%d attempt=%d failed: %s", msg.id, attempt, exc
-            )
-            await asyncio.sleep(2 ** attempt)
-    return None
-
-
-async def _upload_album(
-    client: TelegramClient,
-    dest,
-    messages: list[Message],
-    file_paths: list[Path],
+    msg_ids: list[int],
 ) -> Optional[list[Message]]:
     """
-    Upload an album (grouped media) as a single send_file call with multiple files.
-    Returns list of sent Messages or None on complete failure.
+    Forward a list of message IDs from source to dest with hide_author=True.
+    Returns the list of forwarded Message objects, or None on total failure.
     """
-    caption = _caption_for(messages[0])
-
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            sent = await client.send_file(
-                dest,
-                file=[str(p) for p in file_paths],
-                caption=caption,
-                supports_streaming=True,
+            result = await client.forward_messages(
+                entity=dest,
+                messages=msg_ids,
+                from_peer=source,
+                drop_author=True,   # removes "Forwarded from ..." header
             )
-            ids = [s.id for s in (sent if isinstance(sent, list) else [sent])]
-            log.info(
-                "[UPLOAD] album src=%s -> dest=%s attempt=%d",
-                [m.id for m in messages],
-                ids,
-                attempt,
-            )
-            return sent if isinstance(sent, list) else [sent]
+            # Telethon returns a list or a single message
+            if not isinstance(result, list):
+                result = [result]
+            return result
         except FloodWaitError as e:
             await _sleep_floodwait(e.seconds)
         except Exception as exc:
             log.error(
-                "[UPLOAD] album src=%s attempt=%d failed: %s",
-                [m.id for m in messages],
-                attempt,
-                exc,
+                "[FORWARD] ids=%s attempt=%d failed: %s", msg_ids, attempt, exc
             )
             await asyncio.sleep(2 ** attempt)
     return None
 
 
-def _cleanup(paths: list[Path]) -> None:
-    """Delete temp files after a successful upload."""
-    for p in paths:
-        try:
-            if p and p.exists():
-                p.unlink()
-                log.debug("[CLEANUP] Deleted temp file: %s", p)
-        except OSError as exc:
-            log.warning("[CLEANUP] Could not delete %s: %s", p, exc)
-
-
-async def _process_single_message(
-    client: TelegramClient, dest, msg: Message
+async def _process_message(
+    client: TelegramClient,
+    source,
+    dest,
+    msg: Message,
 ) -> None:
-    """Handle one non-album message."""
+    """Forward a single non-album message."""
     src_id = msg.id
 
-    # ── Skip checks ─────────────────────────────────────────────────────────
     if db.is_processed(src_id):
         log.info("[SKIP] msg_id=%d already processed", src_id)
         db.increment_stat(db.STAT_SKIPPED)
         return
 
-    has_media = _has_media(msg)
-
-    if not has_media:
-        if not COPY_TEXT_MESSAGES:
-            log.info("[SKIP] msg_id=%d no media, COPY_TEXT_MESSAGES=false", src_id)
-            db.increment_stat(db.STAT_SKIPPED)
-            db.mark_processed(src_id, None, status="skipped")
-            return
-        # Text-only message
-        if DRY_RUN:
-            log.info("[DRY_RUN] Would send text msg_id=%d", src_id)
-            db.mark_processed(src_id, None, status="dry_run")
-            db.increment_stat(db.STAT_COPIED)
-            return
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                caption = _caption_for(msg)
-                sent = await client.send_message(dest, caption or "")
-                db.mark_processed(src_id, sent.id, status="ok")
-                db.increment_stat(db.STAT_COPIED)
-                return
-            except FloodWaitError as e:
-                await _sleep_floodwait(e.seconds)
-            except Exception as exc:
-                log.error("[UPLOAD] text msg_id=%d attempt %d: %s", src_id, attempt, exc)
-                await asyncio.sleep(2 ** attempt)
-        db.record_failure(src_id, "Text message upload failed after retries")
-        db.mark_processed(src_id, None, status="failed")
-        db.increment_stat(db.STAT_FAILED)
+    # Skip messages without media unless COPY_TEXT_MESSAGES is enabled
+    if not _has_media(msg) and not COPY_TEXT_MESSAGES:
+        log.info("[SKIP] msg_id=%d no media", src_id)
+        db.increment_stat(db.STAT_SKIPPED)
+        db.mark_processed(src_id, None, status="skipped")
         return
 
-    # ── Media message ────────────────────────────────────────────────────────
-    log.info("[SCAN] msg_id=%d has media", src_id)
+    log.info("[FORWARD] msg_id=%d", src_id)
     db.increment_stat(db.STAT_SCANNED)
 
     if DRY_RUN:
-        log.info("[DRY_RUN] Would download+upload msg_id=%d", src_id)
+        log.info("[DRY_RUN] Would forward msg_id=%d", src_id)
         db.mark_processed(src_id, None, status="dry_run")
         db.increment_stat(db.STAT_COPIED)
         return
 
-    file_path = await _download_media(client, msg)
-    if file_path is None:
-        log.error("[FAILED] msg_id=%d download failed after retries", src_id)
-        db.record_failure(src_id, "Download failed after retries")
+    result = await _forward(client, source, dest, [src_id])
+
+    if result is None:
+        log.error("[FAILED] msg_id=%d forward failed after retries", src_id)
+        db.record_failure(src_id, "Forward failed after retries")
         db.mark_processed(src_id, None, status="failed")
         db.increment_stat(db.STAT_FAILED)
         return
 
-    file_size = file_path.stat().st_size if file_path.exists() else 0
-    db.increment_stat(db.STAT_BYTES, file_size)
-
-    sent = await _upload_single(client, dest, msg, file_path)
-    _cleanup([file_path])
-
-    if sent is None:
-        log.error("[FAILED] msg_id=%d upload failed after retries", src_id)
-        db.record_failure(src_id, "Upload failed after retries")
-        db.mark_processed(src_id, None, status="failed")
-        db.increment_stat(db.STAT_FAILED)
-        return
-
-    db.mark_processed(src_id, sent.id, status="ok", file_path=str(file_path))
+    sent = result[0]
+    db.mark_processed(src_id, sent.id, status="ok")
     db.increment_stat(db.STAT_COPIED)
 
 
 async def _process_album(
-    client: TelegramClient, dest, messages: list[Message]
+    client: TelegramClient,
+    source,
+    dest,
+    messages: list[Message],
 ) -> None:
-    """Handle a group of messages that share a grouped_id (album)."""
-    # Skip entire album if all already processed
+    """Forward an album (grouped media) as a single batch."""
     unprocessed = [m for m in messages if not db.is_processed(m.id)]
     if not unprocessed:
         log.info("[SKIP] album already processed: %s", [m.id for m in messages])
         db.increment_stat(db.STAT_SKIPPED, len(messages))
         return
 
-    log.info("[SCAN] album: %s", [m.id for m in messages])
-    db.increment_stat(db.STAT_SCANNED, len(messages))
+    ids = [m.id for m in unprocessed]
+    log.info("[FORWARD] album ids=%s", ids)
+    db.increment_stat(db.STAT_SCANNED, len(ids))
 
     if DRY_RUN:
-        for m in messages:
-            log.info("[DRY_RUN] Would upload album part msg_id=%d", m.id)
+        for m in unprocessed:
+            log.info("[DRY_RUN] Would forward album part msg_id=%d", m.id)
             db.mark_processed(m.id, None, status="dry_run")
             db.increment_stat(db.STAT_COPIED)
         return
 
-    # Download all parts
-    file_paths: list[Path] = []
-    for msg in messages:
-        p = await _download_media(client, msg)
-        if p is None:
-            # Partial download failure – fall back to individual uploads
-            log.warning(
-                "[DOWNLOAD] Album part msg_id=%d failed; sending as individual", msg.id
-            )
-            await _process_single_message(client, dest, msg)
-            _cleanup(file_paths)
-            return
-        file_paths.append(p)
+    result = await _forward(client, source, dest, ids)
 
-    total_bytes = sum(p.stat().st_size for p in file_paths if p.exists())
-    db.increment_stat(db.STAT_BYTES, total_bytes)
-
-    sent_list = await _upload_album(client, dest, messages, file_paths)
-    _cleanup(file_paths)
-
-    if sent_list is None:
-        for msg in messages:
-            log.error("[FAILED] album msg_id=%d upload failed", msg.id)
-            db.record_failure(msg.id, "Album upload failed after retries")
-            db.mark_processed(msg.id, None, status="failed")
+    if result is None:
+        for m in unprocessed:
+            log.error("[FAILED] album msg_id=%d forward failed", m.id)
+            db.record_failure(m.id, "Album forward failed after retries")
+            db.mark_processed(m.id, None, status="failed")
             db.increment_stat(db.STAT_FAILED)
         return
 
-    for msg, sent in zip(messages, sent_list):
-        db.mark_processed(msg.id, sent.id, status="ok")
+    for m, sent in zip(unprocessed, result):
+        db.mark_processed(m.id, sent.id, status="ok")
         db.increment_stat(db.STAT_COPIED)
 
 
@@ -327,18 +175,20 @@ async def _process_album(
 
 async def migrate(client: TelegramClient) -> None:
     """
-    Main migration loop. Walks source channel oldest→newest, processing each
-    message (or album group) and tracking state in SQLite.
+    Main migration loop. Walks source channel oldest → newest,
+    forwarding each message (or album group) without source attribution.
+    Automatically resumes from the last processed message.
     """
     source = await client.get_entity(_resolve_channel(SOURCE_CHANNEL))
-    dest = await client.get_entity(_resolve_channel(DEST_CHANNEL))
+    dest   = await client.get_entity(_resolve_channel(DEST_CHANNEL))
 
-    log.info("Source  : %s", SOURCE_CHANNEL)
-    log.info("Dest    : %s", DEST_CHANNEL)
+    log.info("Source  : %s  (%s)", SOURCE_CHANNEL, getattr(source, 'title', ''))
+    log.info("Dest    : %s  (%s)", DEST_CHANNEL,   getattr(dest,   'title', ''))
     log.info("DRY_RUN : %s", DRY_RUN)
     log.info("LIMIT   : %s", LIMIT or "none")
+    log.info("Mode    : forward (hide_author=True, no download)")
 
-    # Determine where to resume
+    # ── Resume logic ─────────────────────────────────────────────────────────
     resume_after_id: Optional[int] = None
     if START_FROM_MESSAGE_ID:
         resume_after_id = START_FROM_MESSAGE_ID - 1
@@ -349,53 +199,45 @@ async def migrate(client: TelegramClient) -> None:
             resume_after_id = last
             log.info("[RESUME] Resuming after last processed id=%d", last)
 
-    # Telethon's min_id is exclusive, offset_id also exclusive
     iter_kwargs: dict = {
         "entity": source,
-        "reverse": True,  # oldest first
+        "reverse": True,
         "limit": LIMIT if LIMIT else None,
     }
     if resume_after_id:
-        iter_kwargs["min_id"] = resume_after_id  # exclusive lower bound
+        iter_kwargs["min_id"] = resume_after_id
 
+    # ── Iteration ─────────────────────────────────────────────────────────────
     total_seen = 0
-    album_buffer: dict[int, list[Message]] = {}  # grouped_id -> [messages]
+    album_buffer: dict[int, list[Message]] = {}
 
     async def flush_album(grouped_id: int) -> None:
-        """Process a completed album buffer."""
         msgs = album_buffer.pop(grouped_id, [])
         if msgs:
-            await _process_album(client, dest, msgs)
+            await _process_album(client, source, dest, msgs)
             await asyncio.sleep(DELAY_BETWEEN_UPLOADS)
 
     async for msg in client.iter_messages(**iter_kwargs):
         total_seen += 1
 
-        # Enforce END_AT_MESSAGE_ID
         if END_AT_MESSAGE_ID and msg.id > END_AT_MESSAGE_ID:
             log.info("[SCAN] Reached END_AT_MESSAGE_ID=%d, stopping.", END_AT_MESSAGE_ID)
             break
 
-        # Album (grouped) handling
         if msg.grouped_id:
             gid = msg.grouped_id
             album_buffer.setdefault(gid, [])
             album_buffer[gid].append(msg)
-            # Peek-ahead: we can't know if more parts are coming,
-            # but Telegram groups consecutive messages → flush when group changes.
-            # We flush after the NEXT message arrives with a different group_id.
-            # Handled below via deferred flush.
-            continue  # accumulate, don't process yet
+            continue
 
-        # Flush any pending album before handling a non-album message
+        # Flush any buffered album before processing a non-album message
         for gid in list(album_buffer.keys()):
             await flush_album(gid)
 
-        # Normal single message
-        await _process_single_message(client, dest, msg)
+        await _process_message(client, source, dest, msg)
         await asyncio.sleep(DELAY_BETWEEN_UPLOADS)
 
-    # Flush any remaining albums at end of iteration
+    # Flush remaining albums
     for gid in list(album_buffer.keys()):
         await flush_album(gid)
 
@@ -404,25 +246,28 @@ async def migrate(client: TelegramClient) -> None:
 
 
 async def retry_failed(client: TelegramClient) -> None:
-    """Re-attempt all messages listed in the failures table."""
+    """Re-forward all messages recorded in the failures table."""
     failed_ids = db.get_failed_ids()
     if not failed_ids:
         log.info("No failed messages to retry.")
         return
 
     source = await client.get_entity(_resolve_channel(SOURCE_CHANNEL))
-    dest = await client.get_entity(_resolve_channel(DEST_CHANNEL))
+    dest   = await client.get_entity(_resolve_channel(DEST_CHANNEL))
 
     log.info("[RETRY] %d failed messages to retry", len(failed_ids))
     for src_id in failed_ids:
-        msgs = await client.get_messages(source, ids=src_id)
-        if not msgs:
-            log.warning("[RETRY] Source message %d not found", src_id)
-            continue
-        msg = msgs[0] if isinstance(msgs, list) else msgs
-        # Remove from failures so we get a fresh attempt
         db.remove_failure(src_id)
-        await _process_single_message(client, dest, msg)
+        result = await _forward(client, source, dest, [src_id])
+        if result:
+            db.mark_processed(src_id, result[0].id, status="ok")
+            db.increment_stat(db.STAT_COPIED)
+            log.info("[RETRY] msg_id=%d OK", src_id)
+        else:
+            db.record_failure(src_id, "Retry forward failed")
+            db.mark_processed(src_id, None, status="failed")
+            db.increment_stat(db.STAT_FAILED)
+            log.error("[RETRY] msg_id=%d still failing", src_id)
         await asyncio.sleep(DELAY_BETWEEN_UPLOADS)
 
     log.info("[RETRY] Done.")
@@ -430,9 +275,9 @@ async def retry_failed(client: TelegramClient) -> None:
 
 
 async def test_single_message(client: TelegramClient, msg_id: int) -> None:
-    """Download + upload a single message for testing purposes."""
+    """Forward a single message for testing purposes."""
     source = await client.get_entity(_resolve_channel(SOURCE_CHANNEL))
-    dest = await client.get_entity(_resolve_channel(DEST_CHANNEL))
+    dest   = await client.get_entity(_resolve_channel(DEST_CHANNEL))
 
     msgs = await client.get_messages(source, ids=msg_id)
     msg = msgs[0] if isinstance(msgs, list) else msgs
@@ -440,17 +285,15 @@ async def test_single_message(client: TelegramClient, msg_id: int) -> None:
         log.error("Message %d not found in source channel", msg_id)
         return
 
-    log.info("[TEST] Processing single message id=%d", msg_id)
-    await _process_single_message(client, dest, msg)
+    log.info("[TEST] Forwarding single message id=%d", msg_id)
+    await _process_message(client, source, dest, msg)
 
 
 def _print_stats() -> None:
     stats = db.get_all_stats()
     log.info("── Migration Stats ─────────────────")
-    log.info("  Scanned : %d", stats.get(db.STAT_SCANNED, 0))
-    log.info("  Copied  : %d", stats.get(db.STAT_COPIED, 0))
-    log.info("  Skipped : %d", stats.get(db.STAT_SKIPPED, 0))
-    log.info("  Failed  : %d", stats.get(db.STAT_FAILED, 0))
-    bytes_total = stats.get(db.STAT_BYTES, 0)
-    log.info("  Bytes   : %.2f MB", bytes_total / (1024 * 1024))
+    log.info("  Scanned  : %d", stats.get(db.STAT_SCANNED, 0))
+    log.info("  Forwarded: %d", stats.get(db.STAT_COPIED,  0))
+    log.info("  Skipped  : %d", stats.get(db.STAT_SKIPPED, 0))
+    log.info("  Failed   : %d", stats.get(db.STAT_FAILED,  0))
     log.info("────────────────────────────────────")
