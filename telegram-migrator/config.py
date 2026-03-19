@@ -42,14 +42,14 @@ def get_float(key: str, default: float = 0.0) -> float:
 
 
 # ── Telegram API credentials ──────────────────────────────────────────────────
-API_ID: int = get_int("API_ID", required=False)
-API_HASH: str = get_env("API_HASH", default="", required=False)
+API_ID: int = get_int("API_ID")
+API_HASH: str = get_env("API_HASH", default="")
 STRING_SESSION: str = get_env("STRING_SESSION", default="")
 PHONE: str = get_env("PHONE", default="")
 
 # ── Channel settings ──────────────────────────────────────────────────────────
-SOURCE_CHANNEL: str = get_env("SOURCE_CHANNEL", default="", required=False)
-DEST_CHANNEL: str = get_env("DEST_CHANNEL", default="", required=False)
+SOURCE_CHANNEL: str = get_env("SOURCE_CHANNEL", default="")
+DEST_CHANNEL: str = get_env("DEST_CHANNEL", default="")
 
 # ── Caption behaviour ─────────────────────────────────────────────────────────
 KEEP_CAPTION: bool = get_bool("KEEP_CAPTION", default=True)
