@@ -1,0 +1,133 @@
+Create a production-ready Python Telegram migration tool using TELETHON that logs in with my Telegram user account (String Session or phone login) and copies media from one Telegram channel to another channel that I own/admin.
+
+Goal:
+- Move/copy a very large number of media posts (up to 600,000 messages) from source channel to destination channel.
+- Do NOT use normal forward, because forwarded posts show source attribution.
+- Instead, download the media and re-upload it as a fresh post to destination channel.
+- Preserve message order from oldest to newest.
+- Support resume after stop/crash/restart.
+- High reliability for VPS use.
+- Only work for channels I have legal permission to migrate.
+
+Main requirements:
+1. Use Python 3.11+
+2. Use Telethon
+3. Use asyncio
+4. Use a local SQLite database for tracking progress
+5. Config by .env file
+6. VPS-friendly
+7. Detailed logging to file and console
+8. Graceful FloodWait handling
+9. Auto resume from last processed message
+10. Skip already copied messages
+11. Support media types:
+   - photo
+   - video
+   - document
+   - audio
+   - voice
+   - animation/gif
+12. Preserve caption text if present, but add an option:
+   - KEEP_CAPTION=true/false
+   - If false, send blank caption
+13. Add text-cleaning option for captions:
+   - remove specific words/usernames/links from captions using a configurable blacklist
+   - example: remove @channelusername, t.me links, and custom text patterns
+14. Add DRY_RUN mode
+15. Add LIMIT option for testing first 10/100/1000 posts
+16. Add START_FROM_MESSAGE_ID option
+17. Add END_AT_MESSAGE_ID option
+18. Add a file size check and temp cleanup
+19. Use chunked processing so memory does not grow
+20. Store every processed source message id in SQLite
+21. Add retry logic for upload/download failures
+22. Add summary stats:
+   - total scanned
+   - copied
+   - skipped
+   - failed
+   - total bytes handled
+23. Add a progress display in console
+24. Add a small admin CLI menu:
+   - start migration
+   - resume migration
+   - test single message
+   - show stats
+   - retry failed items
+25. Make code structured into files:
+   - main.py
+   - config.py
+   - session_manager.py
+   - migrator.py
+   - caption_cleaner.py
+   - database.py
+   - logger.py
+   - requirements.txt
+   - .env.example
+   - README.md
+
+Important behavior:
+- Read source messages in ascending order (oldest first).
+- If a message has media, download it to temp folder, then upload to destination, then delete temp file.
+- If a message has grouped media/albums, preserve album grouping where possible.
+- If the message has no media, skip unless COPY_TEXT_MESSAGES=true.
+- If upload fails, retry a few times, then record failure in DB and continue.
+- If Telegram gives FloodWait, sleep exactly required seconds and continue.
+- Add configurable delay between uploads.
+- Support both public usernames and private channel IDs/links where my account has access.
+- Show clear logs like:
+  [SCAN]
+  [DOWNLOAD]
+  [UPLOAD]
+  [SKIP]
+  [FAILED]
+  [RESUME]
+  [FLOODWAIT]
+
+Security and safety:
+- Do not hardcode API credentials.
+- Use .env variables:
+  API_ID=
+  API_HASH=
+  STRING_SESSION=
+  PHONE=
+  SOURCE_CHANNEL=
+  DEST_CHANNEL=
+  KEEP_CAPTION=
+  COPY_TEXT_MESSAGES=
+  DRY_RUN=
+  DELAY_BETWEEN_UPLOADS=
+  MAX_RETRIES=
+  TEMP_DIR=
+- Do not include anything for evading Telegram security or abuse controls.
+- This tool must be only for authorized migration of channels I own/admin.
+
+Caption cleaning:
+- Build a function that removes:
+  - @usernames
+  - t.me links
+  - selected custom keywords from env
+- Keep other caption text intact
+
+Database schema suggestion:
+- processed_messages(source_msg_id primary key, dest_msg_id, status, error, file_path, created_at)
+- failures(source_msg_id primary key, reason, retry_count, updated_at)
+- stats(key primary key, value)
+
+README should include:
+- setup on Ubuntu VPS
+- how to install Python venv
+- how to create Telegram API credentials
+- how to generate String Session
+- how to run the script
+- how to resume after crash
+- how to test with LIMIT=10 first
+- warnings about using only on channels I own or have permission to migrate
+
+Also add:
+- a helper script to generate a String Session
+- clear comments in code
+- robust exception handling
+- clean modular architecture
+
+Output the FULL code for all files, not just snippets.

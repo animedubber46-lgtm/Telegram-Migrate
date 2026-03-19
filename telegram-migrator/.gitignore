@@ -1,0 +1,23 @@
+# Environment — contains secrets, NEVER commit this
+.env
+
+# Telethon session files
+*.session
+*.session-journal
+
+# SQLite database (progress state)
+*.db
+
+# Temporary media downloads
+tmp_media/
+
+# Log files
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.venv/
